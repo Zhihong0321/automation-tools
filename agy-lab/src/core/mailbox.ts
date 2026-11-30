@@ -230,3 +230,101 @@ export async function findMail(l: Login, q: { from: string; subject: string; sin
   }
 }
 
+
+// ---- reading the whole mailbox (the hub's All mail view) ------------------------------
+
+export interface Header {
+  mailbox: string;
+  folder: 'Inbox' | 'Spam';
+  uid: number;
+  from: string | null;
+  from_name: string | null;
+  subject: string | null;
+  received_at: string;
+  unread: boolean;
+}
+
+/** The folders All mail shows: INBOX and, when the mailbox has one, its Spam folder. */
+async function readFolders(client: ImapFlow): Promise<Array<[string, Header['folder']]>> {
+  const boxes = await client.list().catch(() => []);
+  const spam = boxes.find((b: any) => b.specialUse === '\Junk')?.path;
+  return spam ? [['INBOX', 'Inbox'], [spam, 'Spam']] : [['INBOX', 'Inbox']];
+}
+
+/**
+ * The newest `limit` mails of each folder, headers only (sender, subject, date, read or not).
+ * Read-only: nothing is marked read, moved or deleted.
+ */
+export async function listMail(l: Login, limit = 50): Promise<Header[]> {
+  const client = await connect(l);
+  const out: Header[] = [];
+  try {
+    for (const [path, folder] of await readFolders(client)) {
+      const lock = await client.getMailboxLock(path);
+      try {
+        const total = client.mailbox ? client.mailbox.exists : 0;
+        if (!total) continue;
+        const from = Math.max(1, total - limit + 1);
+        for await (const m of client.fetch(`${from}:*`, { uid: true, envelope: true, flags: true, internalDate: true })) {
+          const sender = m.envelope?.from?.[0];
+          const when = m.internalDate ? new Date(m.internalDate) : m.envelope?.date ? new Date(m.envelope.date) : null;
+          out.push({
+            mailbox: l.email, folder, uid: m.uid,
+            from: sender?.address ? String(sender.address).toLowerCase() : null,
+            from_name: sender?.name || null,
+            subject: m.envelope?.subject ?? null,
+            received_at: when && !isNaN(when.getTime()) ? when.toISOString() : new Date(0).toISOString(),
+            unread: !(m.flags && m.flags.has('\Seen')),
+          });
+        }
+      } finally {
+        lock.release();
+      }
+    }
+  } finally {
+    await client.logout().catch(() => {});
+  }
+  return out;
+}
+
+export interface FullMail extends Mail {
+  mailbox: string;
+  folder: Header['folder'];
+  from_full: string | null;
+  to_full: string | null;
+  cc_full: string | null;
+  attachments: Array<{ name: string; size: number; type: string }>;
+}
+
+/** One mail in full, by folder and uid. Read with BODY.PEEK, so it stays unread in Gmail. Null when gone. */
+export async function readMail(l: Login, folder: Header['folder'], uid: number): Promise<FullMail | null> {
+  const client = await connect(l);
+  try {
+    const path = (await readFolders(client)).find(([, f]) => f === folder)?.[0];
+    if (!path) return null;
+    const lock = await client.getMailboxLock(path);
+    try {
+      const m = await client.fetchOne(String(uid), { uid: true, source: true, internalDate: true }, { uid: true });
+      if (!m || !m.source) return null;
+      const p = await simpleParser(m.source);
+      const from = addresses(p.from)[0];
+      const refs = Array.isArray(p.references) ? p.references : p.references ? [p.references] : [];
+      const when = m.internalDate ? new Date(m.internalDate) : p.date ?? new Date();
+      const textOf = (f: any) => (Array.isArray(f) ? f.map((x: any) => x?.text ?? '').join(', ') : f?.text ?? '') || null;
+      return {
+        mailbox: l.email, folder, uid,
+        message_id: p.messageId ?? null, in_reply_to: p.inReplyTo ?? null, references: refs,
+        from: from?.address ?? null, from_name: from?.name || null,
+        to: addresses(p.to).map((a) => a.address), cc: addresses(p.cc).map((a) => a.address),
+        from_full: textOf(p.from), to_full: textOf(p.to), cc_full: textOf(p.cc),
+        subject: p.subject ?? null, text: p.text ?? '', html: typeof p.html === 'string' ? p.html : '',
+        received_at: when.toISOString(),
+        attachments: (p.attachments ?? []).map((a) => ({ name: a.filename || '(no name)', size: a.size ?? 0, type: a.contentType || '' })),
+      };
+    } finally {
+      lock.release();
+    }
+  } finally {
+    await client.logout().catch(() => {});
+  }
+}

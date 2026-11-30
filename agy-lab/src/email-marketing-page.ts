@@ -179,6 +179,16 @@ details.more .list{border-radius:12px}
 .ct time{font-size:12.5px;color:var(--muted);white-space:nowrap}
 .cs{font-size:13px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cp{font-size:14.5px;margin:3px 0 6px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;color:var(--ink2)}
+.mailtools{display:flex;gap:8px;align-items:center;margin-bottom:8px}
+.mailtools select{flex:1;min-width:0}
+.mailtools button{flex:none;min-height:40px;padding:6px 14px}
+.conv.unread b{font-weight:800}
+.reader-h{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:14px;margin-bottom:12px}
+.reader-h h2{font-size:19px;margin:0 0 8px;line-height:1.3;word-break:break-word}
+.reader-h .rs{font-size:13.5px;color:var(--muted);word-break:break-word;margin-top:2px}
+.reader-b{background:#fff;color:#13212e;border:1px solid var(--line);border-radius:16px;overflow:hidden}
+.reader-b iframe{display:block;width:100%;border:0;min-height:200px;background:#fff}
+.reader-t{white-space:pre-wrap;word-break:break-word;padding:14px;font-size:15px;line-height:1.55}
 .searchbar{position:sticky;top:calc(56px + var(--top));z-index:15;background:var(--paper);padding:2px 0 10px;margin-top:-2px}
 .searchbar input{border-radius:999px;padding-left:40px;background:var(--surface) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='18' height='18' fill='none' stroke='%2362717D' stroke-width='2'%3E%3Ccircle cx='8' cy='8' r='6'/%3E%3Cpath d='m13 13 4 4'/%3E%3C/svg%3E") no-repeat 14px center}
 
@@ -354,11 +364,24 @@ body.focus .toast{bottom:calc(86px + var(--bot))}
 </section>
 
 <section id="v-inbox" hidden>
-<nav class="seg" aria-label="Inbox"><a href="#replies" data-view="replies">Waiting <span id="segN"></span></a><a href="#chats" data-view="chats">All conversations</a></nav>
+<nav class="seg" aria-label="Inbox"><a href="#replies" data-view="replies">Waiting <span id="segN"></span></a><a href="#chats" data-view="chats">Conversations</a><a href="#mail" data-view="mail">All mail</a></nav>
+<div id="paneMail" hidden>
+<div class="mailtools"><select id="mailBox" aria-label="Mailbox"><option value="">All mailboxes</option></select><button id="mailFresh">Refresh</button></div>
+<div class="searchbar"><input id="mailSearch" type="search" placeholder="Search sender or subject" autocomplete="off"></div>
+<label class="hint" style="display:flex;gap:8px;align-items:center;margin:0 2px 10px"><input type="checkbox" id="mailWarm"> Show warm-up mail <span id="mailWarmN"></span></label>
+<div class="list" id="mailList"><div class="empty">Loading…</div></div>
+<p class="hint" id="mailNote"></p>
+</div>
+<div id="paneConv">
 <div class="searchbar" id="chatTools" hidden><input id="chatSearch" type="search" placeholder="Search company or email" autocomplete="off"></div>
 <div class="list" id="convList"><div class="empty">Loading…</div></div>
 <p class="hint" id="chatNote" hidden>Only threads where the lead wrote back.</p>
 <div id="openAny" hidden><label class="f" for="threadEmail">Open any lead by email</label><div class="btns" style="flex-wrap:nowrap"><input id="threadEmail" type="email" inputmode="email" placeholder="name@company.com"><button id="threadGo">Open</button></div></div>
+</div>
+</section>
+
+<section id="v-mailread" hidden>
+<div id="mrBody"><div class="empty">Loading…</div></div>
 </section>
 
 <section id="v-reply" hidden>
@@ -564,10 +587,10 @@ body.focus .toast{bottom:calc(86px + var(--bot))}
 
   // ---- routing ----
   // A hash name maps to the section that shows it, a section to its bottom tab.
-  var SECTION={dashboard:'dashboard',replies:'inbox',chats:'inbox',reply:'reply',campaigns:'campaigns',templates:'campaigns',campaign:'campaign',template:'template',leads:'leads',forms:'leads',sentreport:'leads',warmup:'warmup'};
-  var TAB={dashboard:'dashboard',inbox:'replies',reply:'replies',campaigns:'campaigns',campaign:'campaigns',template:'campaigns',leads:'leads',warmup:'warmup'};
-  var TITLE={dashboard:'Email hub',inbox:'Inbox',campaigns:'Campaigns',leads:'Leads',warmup:'Warm-up',reply:'Reply',campaign:'Campaign',template:'Template'};
-  var FOCUS={reply:'#replies',campaign:'#campaigns',template:'#templates'};
+  var SECTION={dashboard:'dashboard',replies:'inbox',chats:'inbox',mail:'inbox',mailread:'mailread',reply:'reply',campaigns:'campaigns',templates:'campaigns',campaign:'campaign',template:'template',leads:'leads',forms:'leads',sentreport:'leads',warmup:'warmup'};
+  var TAB={dashboard:'dashboard',inbox:'replies',reply:'replies',mailread:'replies',campaigns:'campaigns',campaign:'campaigns',template:'campaigns',leads:'leads',warmup:'warmup'};
+  var TITLE={dashboard:'Email hub',inbox:'Inbox',mailread:'Mail',campaigns:'Campaigns',leads:'Leads',warmup:'Warm-up',reply:'Reply',campaign:'Campaign',template:'Template'};
+  var FOCUS={reply:'#replies',mailread:'#mail',campaign:'#campaigns',template:'#templates'};
   function route(soft){
     var h=location.hash.replace(/^#/,'')||'dashboard';var parts=h.split('/');var v=SECTION[parts[0]]?parts[0]:'dashboard';var sec=SECTION[v];
     if(!soft){show('error');show('info');closeSheet()}
@@ -580,7 +603,9 @@ body.focus .toast{bottom:calc(86px + var(--bot))}
     S.loadedAt=Date.now();
     if(soft&&focus)return; // never reload an open editor or reply over what is being typed
     if(sec==='dashboard')loadDashboard();
-    if(sec==='inbox'){var all=v==='chats';$('chatTools').hidden=!all;$('openAny').hidden=!all;$('chatNote').hidden=!all;loadConvos().then(renderInbox)}
+    if(sec==='inbox'){var isMail=v==='mail';$('paneMail').hidden=!isMail;$('paneConv').hidden=isMail;
+      if(isMail)loadMail(false);else{var all=v==='chats';$('chatTools').hidden=!all;$('openAny').hidden=!all;$('chatNote').hidden=!all;loadConvos().then(renderInbox)}}
+    if(v==='mailread')openMail(decodeURIComponent(parts[1]||''),parts[2]||'Inbox',Number(parts[3])||0);
     if(v==='reply')openReply(Number(parts[1])||null,decodeURIComponent(parts.slice(2).join('/')));
     if(v==='campaigns'){$('paneCamps').hidden=false;$('paneTpls').hidden=true;loadStatus().then(renderCampaigns).catch(fail)}
     if(v==='templates'){$('paneCamps').hidden=true;$('paneTpls').hidden=false;loadTemplates()}
@@ -898,6 +923,59 @@ body.focus .toast{bottom:calc(86px + var(--bot))}
   $('chatSearch').oninput=renderInbox;
   $('threadGo').onclick=function(){var em=$('threadEmail').value.trim().toLowerCase();if(em)location.hash='#reply/0/'+encodeURIComponent(em)};
   $('threadEmail').onkeydown=function(e){if(e.key==='Enter')$('threadGo').click()};
+
+  // ---- all mail: every mail in our mailboxes, read live ----
+  function mailHref(m){return '#mailread/'+encodeURIComponent(m.mailbox)+'/'+m.folder+'/'+m.uid}
+  function loadMail(fresh){
+    if(S.mail&&!fresh){renderMail();return}
+    $('mailList').innerHTML='<div class="empty">Reading the mailboxes…</div>';
+    return api('/api/email-marketing/mail'+(fresh?'?fresh=1':'')).then(function(r){
+      S.mail=r;
+      var sel=$('mailBox'),cur=sel.value;
+      sel.innerHTML='<option value="">All mailboxes</option>'+(r.mailboxes||[]).map(function(b){return '<option value="'+esc(b.email)+'">'+esc(b.email)+(b.ok?'':' (cannot read)')+'</option>'}).join('');
+      sel.value=cur;renderMail();
+    }).catch(function(e){$('mailList').innerHTML='<div class="empty">'+esc(e.message)+'</div>'});
+  }
+  function renderMail(){
+    var r=S.mail;if(!r)return;
+    var box=$('mailBox').value,q=$('mailSearch').value.trim().toLowerCase(),warm=$('mailWarm').checked;
+    var inBox=(r.rows||[]).filter(function(m){return !box||m.mailbox===box});
+    var warmN=inBox.filter(function(m){return m.warmup}).length;
+    $('mailWarmN').textContent=warmN?'('+warmN+')':'';
+    var rows=inBox.filter(function(m){return (warm||!m.warmup)&&(!q||((m.from||'')+' '+(m.from_name||'')+' '+(m.subject||'')).toLowerCase().indexOf(q)>=0)});
+    $('mailList').innerHTML=rows.length?rows.slice(0,400).map(function(m){
+      var who=m.from_name||m.from||'(no sender)';
+      return '<a class="conv'+(m.unread?' unread':'')+'" href="'+mailHref(m)+'"><span class="av'+(m.lead?' wait':'')+'">'+esc(initial(who))+'</span><span class="cb"><span class="ct"><b>'+esc(who)+'</b><time>'+ago(m.received_at)+'</time></span>'+
+        '<span class="cp" style="-webkit-line-clamp:1;margin:2px 0">'+esc(m.subject||'(no subject)')+'</span>'+
+        '<span class="cs" style="display:block">To '+esc(m.mailbox)+'</span>'+
+        '<span style="display:flex;gap:6px;margin-top:4px;flex-wrap:wrap">'+(m.unread?'<span class="chip blue">Unread</span>':'')+(m.lead?'<span class="chip warn">Lead</span>':'')+(m.folder==='Spam'?'<span class="chip bad">Spam</span>':'')+(m.warmup?'<span class="chip">Warm-up</span>':'')+'</span></span></a>'}).join('')
+      :'<div class="empty">'+((r.rows||[]).length?'No mail matches.':'No mail in the mailboxes.')+'</div>';
+    var bad=(r.mailboxes||[]).filter(function(b){return !b.ok});
+    $('mailNote').innerHTML=(r.mailboxes||[]).length+' mailboxes read '+ago(r.read_at)+' ago, newest 60 of Inbox and Spam each. Opening a mail here does not mark it read.'+
+      (bad.length?'<br><span class="bad">Cannot read: '+bad.map(function(b){return esc(b.email)+' ('+esc(b.error)+')'}).join('; ')+'</span>':'');
+  }
+  $('mailBox').onchange=renderMail;$('mailSearch').oninput=renderMail;$('mailWarm').onchange=renderMail;
+  $('mailFresh').onclick=function(){loadMail(true)};
+  function openMail(box,folder,uid){
+    $('mrBody').innerHTML='<div class="empty">Opening…</div>';
+    api('/api/email-marketing/mail/message?mailbox='+encodeURIComponent(box)+'&folder='+encodeURIComponent(folder)+'&uid='+uid).then(function(r){
+      var m=r.mail||{};
+      var h='<div class="reader-h"><h2>'+esc(m.subject||'(no subject)')+'</h2>'+
+        '<div class="rs"><b>From</b> '+esc(m.from_full||m.from||'')+'</div>'+
+        '<div class="rs"><b>To</b> '+esc(m.to_full||m.mailbox)+'</div>'+(m.cc_full?'<div class="rs"><b>Cc</b> '+esc(m.cc_full)+'</div>':'')+
+        '<div class="rs">'+when(m.received_at)+(m.folder==='Spam'?', in Spam':'')+'</div>'+
+        ((m.attachments||[]).length?'<div class="rs"><b>Attachments</b> '+m.attachments.map(function(a){return esc(a.name)}).join(', ')+'</div>':'')+
+        (m.lead?'<div class="btns" style="margin-top:10px"><a class="chip warn" style="text-decoration:none;padding:6px 12px" href="#reply/'+(m.campaign_id||0)+'/'+encodeURIComponent(m.from)+'">Open the conversation and reply</a></div>':'')+
+        '</div>';
+      h+='<div class="reader-b">'+(m.html?'<iframe id="mrFrame" sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer" title="Mail"></iframe>':'<div class="reader-t">'+esc(m.text||'(empty)')+'</div>')+'</div>';
+      $('mrBody').innerHTML=h;
+      if(m.html){
+        var f=$('mrFrame');
+        f.onload=function(){try{var d=f.contentDocument;f.style.height=Math.max(200,d.documentElement.scrollHeight+20)+'px'}catch(e){f.style.height='70vh'}};
+        f.srcdoc='<!doctype html><html><head><meta charset="utf-8"><base target="_blank"><style>body{margin:14px;font:15px/1.5 system-ui,sans-serif;color:#13212e;word-break:break-word}img{max-width:100%;height:auto}table{max-width:100%}</style></head><body>'+m.html+'</body></html>';
+      }
+    }).catch(function(e){$('mrBody').innerHTML='<div class="empty">'+esc(e.message)+'</div>'});
+  }
 
   // ---- one reply ----
   function neighbours(campaignId,email){

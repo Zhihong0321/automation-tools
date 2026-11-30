@@ -39,6 +39,7 @@ import * as callMe from './call-me.ts';
 import * as siteEmails from './site-emails.ts';
 import * as emailMarketing from './email-marketing.ts';
 import * as emailReplies from './email-replies.ts';
+import * as emailMail from './email-mail.ts';
 import * as emailInbox from './email-inbox.ts';
 import * as warmup from './warmup.ts';
 import * as contactFormDelivery from './contact-form-delivery.ts';
@@ -424,6 +425,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
 
   // ---- email marketing: lead emails into Smartlead campaigns, replies back --------
   if (await emailReplies.handle(req, res, url, { json, readJson })) return;
+  if (await emailMail.handle(req, res, url, { json })) return;
   if (await emailMarketing.handle(req, res, url, { json, readJson })) return;
   if (await warmup.handle(req, res, url, { json, readJson })) return;
 
