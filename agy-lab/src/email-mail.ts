@@ -17,8 +17,10 @@ type Ctx = { json: (res: http.ServerResponse, status: number, body: unknown) => 
 export const isWarmup = (from: string | null, ours: Set<string>) =>
   Boolean(from) && (/(\.wm@eternalgy\.me|^warmup\.[a-z]+@eternalgy\.me)$/i.test(from!) || ours.has(from!));
 
-/** Per mailbox: newest mails of each folder. */
-const PER_FOLDER = 60;
+/** Per mailbox: headers read from each folder (headers only, so this stays light). */
+const PER_FOLDER = 400;
+/** Warm-up mail is most of every mailbox; only this many of the newest per mailbox are kept, so real mail is not pushed out. */
+const WARMUP_KEEP = 30;
 
 async function leadSenders(): Promise<Map<string, { campaign_id: string }>> {
   if (!db.configured()) return new Map();
@@ -42,9 +44,13 @@ export async function list() {
     })),
     leadSenders(),
   ]);
-  const rows = results.flatMap((r) => r.rows).map((h) => {
-    const lead = h.from ? leads.get(h.from) : undefined;
-    return { ...h, warmup: isWarmup(h.from, ours), lead: Boolean(lead), campaign_id: lead ? Number(lead.campaign_id) : null };
+  const rows = results.flatMap((r) => {
+    const marked = r.rows.map((h) => {
+      const lead = h.from ? leads.get(h.from) : undefined;
+      return { ...h, warmup: isWarmup(h.from, ours), lead: Boolean(lead), campaign_id: lead ? Number(lead.campaign_id) : null };
+    }).sort((a, b) => b.received_at.localeCompare(a.received_at));
+    let warm = 0;
+    return marked.filter((m) => !m.warmup || ++warm <= WARMUP_KEEP);
   }).sort((a, b) => b.received_at.localeCompare(a.received_at));
   return {
     read_at: new Date().toISOString(),

@@ -943,7 +943,7 @@ body.focus .toast{bottom:calc(86px + var(--bot))}
     var warmN=inBox.filter(function(m){return m.warmup}).length;
     $('mailWarmN').textContent=warmN?'('+warmN+')':'';
     var rows=inBox.filter(function(m){return (warm||!m.warmup)&&(!q||((m.from||'')+' '+(m.from_name||'')+' '+(m.subject||'')).toLowerCase().indexOf(q)>=0)});
-    $('mailList').innerHTML=rows.length?rows.slice(0,400).map(function(m){
+    $('mailList').innerHTML=rows.length?rows.slice(0,600).map(function(m){
       var who=m.from_name||m.from||'(no sender)';
       return '<a class="conv'+(m.unread?' unread':'')+'" href="'+mailHref(m)+'"><span class="av'+(m.lead?' wait':'')+'">'+esc(initial(who))+'</span><span class="cb"><span class="ct"><b>'+esc(who)+'</b><time>'+ago(m.received_at)+'</time></span>'+
         '<span class="cp" style="-webkit-line-clamp:1;margin:2px 0">'+esc(m.subject||'(no subject)')+'</span>'+
@@ -951,7 +951,7 @@ body.focus .toast{bottom:calc(86px + var(--bot))}
         '<span style="display:flex;gap:6px;margin-top:4px;flex-wrap:wrap">'+(m.unread?'<span class="chip blue">Unread</span>':'')+(m.lead?'<span class="chip warn">Lead</span>':'')+(m.folder==='Spam'?'<span class="chip bad">Spam</span>':'')+(m.warmup?'<span class="chip">Warm-up</span>':'')+'</span></span></a>'}).join('')
       :'<div class="empty">'+((r.rows||[]).length?'No mail matches.':'No mail in the mailboxes.')+'</div>';
     var bad=(r.mailboxes||[]).filter(function(b){return !b.ok});
-    $('mailNote').innerHTML=(r.mailboxes||[]).length+' mailboxes read '+ago(r.read_at)+' ago, newest 60 of Inbox and Spam each. Opening a mail here does not mark it read.'+
+    $('mailNote').innerHTML=(r.mailboxes||[]).length+' mailboxes read '+ago(r.read_at)+' ago, the newest 400 of Inbox and Spam each (warm-up mail: the newest 30 per mailbox). Opening a mail here does not mark it read.'+
       (bad.length?'<br><span class="bad">Cannot read: '+bad.map(function(b){return esc(b.email)+' ('+esc(b.error)+')'}).join('; ')+'</span>':'');
   }
   $('mailBox').onchange=renderMail;$('mailSearch').oninput=renderMail;$('mailWarm').onchange=renderMail;
