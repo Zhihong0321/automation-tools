@@ -1,15 +1,12 @@
-// /api/email-marketing: the hub's lead emails, sent and answered through Smartlead.
+// /api/email-marketing: the hub's lead emails, sent from our own mailboxes and answered here.
 //
 // Leads are email-list.ts rows that carry both a company name and a usable email.
-// Pushing them into a Smartlead campaign is recorded in email_marketing_lead, so the
-// lead list shows which campaign each email is already in and a second push skips it.
-// Campaigns, sending, replies and the inbox live in Smartlead; these routes read and
-// drive them so the whole loop runs from /email-marketing.
-//
-// Every campaign carries a hub webhook (added when the hub creates a campaign, and by
-// a sync every 30 minutes for campaigns made in Smartlead itself). Its events land in
-// email_marketing_event; replies, bounces, unsubscribes and category changes are also
-// written to the lead's lead_activity_log, so the telemarketer sees them.
+// Adding them to a campaign is recorded in email_marketing_lead, so the lead list shows
+// which campaign each email is already in and a second push skips it.
+// Campaigns, sending, follow-ups and stops run in email-sender.ts (Smartlead is gone; its
+// functions answer the same calls). Every send, reply, bounce and unsubscribe is written to
+// email_marketing_event and email_marketing_lead, and replies, bounces and unsubscribes to
+// the lead's lead_activity_log, so the telemarketer sees them.
 import type http from 'node:http';
 import crypto from 'node:crypto';
 import * as db from './reportdb.ts';
@@ -20,7 +17,7 @@ import * as templates from './email-templates.ts';
 import * as autopilot from './email-autopilot.ts';
 import * as formAutopilot from './form-autopilot.ts';
 import { deliver } from './contact-form-delivery.ts';
-import { smartlead as sl } from './core/index.ts';
+import * as sl from './email-sender.ts';
 
 type Ctx = {
   json: (res: http.ServerResponse, status: number, body: unknown) => void;
@@ -214,7 +211,6 @@ async function setup(id: number, body: Record<string, unknown>, isNew: boolean):
   const schedule = readSchedule(body.schedule);
   if (schedule) await attempt('schedule', () => sl.saveSchedule(id, schedule));
   if (isNew) await attempt('settings', () => sl.saveSettings(id));
-  if (isNew && webhookUrl()) await attempt('webhook', () => ensureWebhook(id));
   const mailboxes = Array.isArray(body.mailbox_ids) ? body.mailbox_ids.map(Number).filter(Boolean) : [];
   if (mailboxes.length) await attempt('mailboxes', () => sl.attachMailboxes(id, mailboxes));
   return errors;
@@ -281,14 +277,14 @@ export function threadMessage(h: any) {
   };
 }
 
-/** Every campaign thread with this email, found from Smartlead's lead record. */
+/** Every campaign thread with this email, from the sender's leads. */
 export async function threads(email: string, onlyCampaign: number | null) {
-  const lead = await sl.call('GET', '/leads/?email=' + encodeURIComponent(email)).catch(() => null);
+  const lead = await sl.findLead(email).catch(() => null);
   if (!lead?.id) return { lead: null, threads: [] };
   const camps: any[] = (lead.lead_campaign_data ?? []).filter((c: any) => !onlyCampaign || Number(c.campaign_id) === onlyCampaign);
   const out = [];
   for (const c of camps) {
-    const h = await sl.messageHistory(Number(c.campaign_id), Number(lead.id)).catch((err) => ({ history: [], error: (err as Error).message }));
+    const h = await sl.messageHistory(Number(c.campaign_id), Number(c.lead_id)).catch((err) => ({ history: [], error: (err as Error).message }));
     out.push({
       campaign_id: Number(c.campaign_id), campaign_name: c.campaign_name, category_id: c.lead_category_id,
       last_sent_at: c.last_sent_at, last_reply_at: c.last_reply_at,
@@ -316,32 +312,8 @@ export function webhookUrl(): string | null {
   return base ? base.replace(/\/+$/, '') + WEBHOOK_PATH + '?key=' + webhookKey() : null;
 }
 
-/** Adds the hub webhook to a campaign, or repoints it when the URL changed. Returns whether it wrote. */
-async function ensureWebhook(campaignId: number): Promise<boolean> {
-  const want = webhookUrl();
-  if (!want) return false;
-  const hooks = (await sl.campaignWebhooks(campaignId)) ?? [];
-  const ours = hooks.find((w) => String(w.webhook_url ?? '').includes(WEBHOOK_PATH));
-  const complete = ours && sl.WEBHOOK_EVENTS.every((e) => (ours.event_types ?? []).includes(e));
-  if (ours && ours.webhook_url === want && complete) return false;
-  await sl.saveWebhook(campaignId, { id: ours?.id ?? null, name: 'ee-auto hub', webhook_url: want });
-  return true;
-}
-
 export const webhookState = { last_sync: null as string | null, campaigns: 0, with_webhook: 0, added: 0, errors: [] as string[] };
 
-export async function syncWebhooks(): Promise<typeof webhookState> {
-  const list = (await sl.listCampaigns()) ?? [];
-  let ok = 0, added = 0;
-  const errors: string[] = [];
-  for (const c of list) {
-    try { if (await ensureWebhook(c.id)) added++; ok++; } catch (err) { errors.push(`${c.name}: ${(err as Error).message}`); }
-  }
-  Object.assign(webhookState, { last_sync: new Date().toISOString(), campaigns: list.length, with_webhook: ok, added: webhookState.added + added, errors });
-  return webhookState;
-}
-
-/** Every 30 minutes, so a campaign made in Smartlead's own UI still reports back. */
 /** What the autopilot needs from this file: the target leads not in a campaign yet, a campaign's state, and push. */
 const autopilotDeps = (): autopilot.Deps<MarketingLead> => ({
   // Companies that cannot be contacted through their website contact form.
@@ -369,12 +341,8 @@ export function start(): void {
   const autoTick = () => void autopilot.tick(autopilotDeps()).catch((err: Error) => console.warn('[email-autopilot] ' + err.message));
   setTimeout(autoTick, 90_000);
   setInterval(autoTick, 10 * 60_000);
-  if (!sl.configured() || !webhookUrl()) return;
-  const tick = () => void syncWebhooks()
-    .then((s) => { if (s.errors.length) console.warn('[email-marketing] webhook sync: ' + s.errors.join('; ')); })
-    .catch((err: Error) => console.warn('[email-marketing] webhook sync failed: ' + err.message));
-  setTimeout(tick, 15_000);
-  setInterval(tick, 30 * 60_000);
+  // The sender: every two minutes, the due emails of every active campaign (email-sender.ts).
+  sl.start();
 }
 
 /** One webhook call, whichever field names this Smartlead build sends. */
@@ -527,12 +495,13 @@ export async function handle(req: http.IncomingMessage, res: http.ServerResponse
       return send(200, {
         configured: true,
         categories: cats,
-        webhook: { ready: Boolean(webhookUrl()), ...webhookState, last_event_at: events?.last ?? null, events_7d: Number(events?.week ?? 0) },
+        webhook: { ready: true, ...webhookState, last_event_at: events?.last ?? null, events_7d: Number(events?.week ?? 0) },
+        sender: { ...sl.state, settings: await sl.getSettings().catch(() => sl.DEFAULT_SETTINGS) },
         mailboxes: (mailboxes ?? []).map((m: any) => ({
           id: m.id, email: pick(m, 'from_email', 'email'), name: pick(m, 'from_name', 'name'), type: pick(m, 'type'),
           daily_limit: pick(m, 'message_per_day', 'max_email_per_day'), sent_today: pick(m, 'daily_sent_count'),
           warmup: pick(m, 'warmup_details.status'), reputation: pick(m, 'warmup_details.warmup_reputation'),
-          smtp_ok: pick(m, 'is_smtp_success'), imap_ok: pick(m, 'is_imap_success'),
+          smtp_ok: pick(m, 'is_smtp_success'), imap_ok: pick(m, 'is_imap_success'), smtp_error: pick(m, 'smtp_error'),
         })),
       });
     }
@@ -574,9 +543,16 @@ export async function handle(req: http.IncomingMessage, res: http.ServerResponse
       return send(200, { started, run: mailHosts.runState() });
     }
 
-    if (method === 'POST' && p === '/api/email-marketing/webhooks/sync') {
-      if (!webhookUrl()) return send(503, { error: 'no public URL: set SMARTLEAD_WEBHOOK_BASE' });
-      return send(200, await syncWebhooks());
+    // The sender: its state and the emails per mailbox per day; POST changes the limit, .../tick sends what is due now.
+    if (p === '/api/email-marketing/sender' || p === '/api/email-marketing/sender/tick') {
+      if (!db.configured()) return send(503, { error: 'no report database configured' });
+      if (method === 'POST' && p === '/api/email-marketing/sender') {
+        const settings = await sl.saveSettings_(await ctx.readJson(req));
+        db.invalidateSwr('emailMarketing:mailboxes');
+        return send(200, { settings });
+      }
+      if (method === 'POST' && p.endsWith('/tick')) await sl.tick();
+      return send(200, { state: sl.state, settings: await sl.getSettings(), mailboxes: await sl.listMailboxes() });
     }
 
     if (method === 'GET' && p === '/api/email-marketing/events') {
@@ -726,7 +702,7 @@ export async function handle(req: http.IncomingMessage, res: http.ServerResponse
       const body = await ctx.readJson(req);
       const name = String(body.name ?? '').trim();
       if (!name) return send(400, { error: 'name is required' });
-      // Before the campaign exists in Smartlead, so a broken email leaves no empty campaign behind.
+      // Before the campaign exists, so a broken email leaves no empty campaign behind.
       try { await prepareSteps(body.steps); } catch (err) { return send(400, { error: (err as Error).message }); }
       const id = await sl.createCampaign(name);
       const errors = await setup(id, body, true);
@@ -846,7 +822,7 @@ export async function handle(req: http.IncomingMessage, res: http.ServerResponse
 
     return send(404, { error: 'not found' });
   } catch (err) {
-    const status = err instanceof sl.SmartleadError ? (err.status >= 500 ? 502 : err.status) : 500;
+    const status = err instanceof sl.SenderError ? err.status : ((err as { status?: number }).status ?? 500);
     return send(status, { error: (err as Error).message });
   }
 }

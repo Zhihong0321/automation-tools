@@ -328,3 +328,42 @@ export async function readMail(l: Login, folder: Header['folder'], uid: number):
     await client.logout().catch(() => {});
   }
 }
+
+// ---- bounces (the hub's own sender, email-sender.ts) ------------------------------------
+
+export interface Bounce { message_id: string | null; failed: string[]; at: string }
+
+/** Addresses a delivery-failure mail names as not delivered: its X-Failed-Recipients and Final-Recipient lines. */
+export function failedRecipients(raw: string): string[] {
+  const out = new Set<string>();
+  const add = (s: string) => { const m = s.trim().toLowerCase().match(/[^\s<>;,"']+@[^\s<>;,"']+\.[a-z]{2,}/); if (m) out.add(m[0]); };
+  for (const m of raw.matchAll(/^X-Failed-Recipients:\s*(.+)$/gim)) m[1].split(',').forEach(add);
+  for (const m of raw.matchAll(/^(?:Final|Original)-Recipient:\s*rfc822;\s*(\S+)/gim)) add(m[1]);
+  return [...out];
+}
+
+/** Delivery-failure mails (from mailer-daemon or postmaster) in INBOX since `since`, with who they name. Read-only. */
+export async function bounces(l: Login, since: Date): Promise<Bounce[]> {
+  const client = await connect(l);
+  try {
+    const lock = await client.getMailboxLock('INBOX');
+    try {
+      const uids = ((await client.search({ since, or: [{ from: 'mailer-daemon' }, { from: 'postmaster' }] }, { uid: true })) || []);
+      const out: Bounce[] = [];
+      if (!uids.length) return out;
+      for await (const m of client.fetch(uids.join(','), { uid: true, source: true, internalDate: true, envelope: true }, { uid: true })) {
+        if (!m.source) continue;
+        out.push({
+          message_id: m.envelope?.messageId ?? null,
+          failed: failedRecipients(m.source.toString('utf8')),
+          at: (m.internalDate ? new Date(m.internalDate) : new Date()).toISOString(),
+        });
+      }
+      return out;
+    } finally {
+      lock.release();
+    }
+  } finally {
+    await client.logout().catch(() => {});
+  }
+}

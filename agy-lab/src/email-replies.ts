@@ -8,10 +8,10 @@
 import fs from 'node:fs';
 import type http from 'node:http';
 import * as db from './reportdb.ts';
-import { llm, mailbox } from './core/index.ts';
+import { llm } from './core/index.ts';
 import * as inbox from './email-inbox.ts';
 import * as templates from './email-templates.ts';
-import { campaignRow, leads, stripQuoted, textToHtml, webhookEvent } from './email-marketing.ts';
+import { cachedCampaignRows, cachedMailboxes, campaignRow, leads, stripQuoted, textToHtml, webhookEvent } from './email-marketing.ts';
 
 type Ctx = {
   json: (res: http.ServerResponse, status: number, body: unknown) => void;
@@ -328,9 +328,8 @@ export async function conversations(): Promise<Conversation[]> {
 export async function dashboard() {
   const [leadSet, campaigns, mailboxes, convos, daily] = await Promise.all([
     db.configured() ? leads({}) : Promise.resolve({ all: [], shown: [] }),
-    // Smartlead is no longer used: no campaign rows from it, the mailboxes are our own logins.
-    Promise.resolve([] as ReturnType<typeof campaignRow>[]),
-    Promise.resolve(mailbox.logins().map((l) => ({ email: l.email }))),
+    cachedCampaignRows().catch(() => [] as ReturnType<typeof campaignRow>[]),
+    cachedMailboxes().catch(() => []),
     conversations().catch(() => []),
     db.sql<{ day: string; sent: string; opened: string; replied: string; bounced: string }>(`
       with days as (

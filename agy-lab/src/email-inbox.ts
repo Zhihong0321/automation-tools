@@ -12,7 +12,7 @@
 // SMTP, in its own thread (email-replies.ts send()).
 import * as db from './reportdb.ts';
 import { mailbox, secrets } from './core/index.ts';
-import * as templates from './email-templates.ts';
+import { personName } from './email-sender.ts';
 import { htmlToText, stripQuoted, textToHtml } from './email-marketing.ts';
 
 export interface InboxRow {
@@ -246,14 +246,13 @@ export function asMessage(r: InboxRow) {
 }
 
 /**
- * Answers a mail from the mailbox it came to, in its own thread, under the sender
- * profile's name. The sign-off is already in the text (email-replies.ts). The answer is
+ * Answers a mail from the mailbox it came to, in its own thread, under that mailbox's
+ * person (cheryl.ng@ -> Cheryl Ng), as the campaign email was. The sign-off is already in the text (email-replies.ts). The answer is
  * kept as an outbound row so the thread shows it.
  */
 export async function answer(to: InboxRow, text: string): Promise<string> {
   const login = mailbox.logins().find((l) => l.email === to.mailbox);
   if (!login) throw Object.assign(new Error(`no login saved for ${to.mailbox} on /workers, so the answer cannot be sent from it`), { status: 503 });
-  const sender = await templates.getSender().catch(() => templates.DEFAULT_SENDER);
   const subject = /^re:/i.test(to.subject ?? '') ? String(to.subject) : 'Re: ' + (to.subject || 'your email');
   const when = new Date(to.received_at).toUTCString();
   const theirs = to.body_text ?? htmlToText(to.body_html ?? '');
@@ -263,7 +262,7 @@ export async function answer(to: InboxRow, text: string): Promise<string> {
   const plain = text + `\n\nOn ${when}, ${to.email} wrote:\n` + theirs.split('\n').map((l) => '> ' + l).join('\n');
   const refs = [...(to.refs ?? []), to.message_id].filter(Boolean);
   const messageId = await mailbox.send(login, {
-    to: to.email, from_name: sender.sender_name || null, bcc: null,
+    to: to.email, from_name: personName(login.email), bcc: null,
     subject, text: plain, html, in_reply_to: to.message_id, references: refs,
   });
   await db.sql(

@@ -1,7 +1,7 @@
 // Email autopilot: every weekday morning the hub picks the day's new leads and adds
-// them to the Smartlead campaign you chose; Smartlead sends them inside the
-// campaign's schedule. It ships OFF. Nothing is added until it is switched on here
-// and the campaign is started in Smartlead.
+// them to the campaign you chose; the hub's sender (email-sender.ts) sends them inside
+// the campaign's schedule. It ships OFF. Nothing is added until it is switched on here
+// and the campaign is started on the Campaigns tab.
 //
 // Who is picked (pickBatch):
 //   - leads in no campaign yet, whose mail host is known and takes mail
@@ -52,7 +52,7 @@ export function klNow(now: Date = new Date()): { day: string; hour: number; week
   return { day: `${parts.year}-${parts.month}-${parts.day}`, hour: Number(parts.hour), weekday: String(parts.weekday) };
 }
 
-/** The window the daily batch goes in: weekdays 08:00 to 15:00 KL, so Smartlead has the day to send it. */
+/** The window the daily batch goes in: weekdays 08:00 to 15:00 KL, so the sender has the day to send it. */
 export function inWindow(now: Date = new Date()): boolean {
   const t = klNow(now);
   return !['Sat', 'Sun'].includes(t.weekday) && t.hour >= 8 && t.hour < 15;
@@ -154,8 +154,8 @@ export function plan<T extends PoolRow>(input: { settings: Settings; today: stri
   const target = todaysTarget(s, input.today);
   const skip = (why: string): Plan<T> => ({ skip: why, target, rows: [] });
   if (!s.campaign_id) return skip('Choose the campaign to feed.');
-  if (!c) return skip('The campaign was not found in Smartlead.');
-  if (!ACTIVE.has(c.status.toUpperCase())) return skip(`The campaign is ${c.status.toLowerCase()}. Start it in Smartlead and the next check adds leads.`);
+  if (!c) return skip('The campaign was not found. Choose one on the Campaigns tab.');
+  if (!ACTIVE.has(c.status.toUpperCase())) return skip(`The campaign is ${c.status.toLowerCase()}. Start it on the Campaigns tab and the next check adds leads.`);
   if (c.sent >= 20 && c.bounced / c.sent >= (s.max_bounce_rate ?? 0.03)) return skip(`Paused: ${(100 * c.bounced / c.sent).toFixed(1)}% of ${c.sent} sent emails bounced. Check the leads, then raise or reset the limit.`);
   const room = c.max_new_per_day > 0 ? Math.min(target, c.max_new_per_day) : target;
   const want = room - c.not_started;
@@ -245,13 +245,13 @@ export async function runOnce<T extends PoolRow & { company_name?: string }>(dep
   if (!claim.rows.length) return finish(empty('Already added today\'s batch.'));
   try {
     const out = await deps.push(settings.campaign_id!, campaign!.name, p.rows);
-    if (!out.added && !out.sent) throw new Error(out.errors.join('; ') || 'Smartlead took none of them');
+    if (!out.added && !out.sent) throw new Error(out.errors.join('; ') || 'the campaign took none of them');
     if (campaign!.status.toUpperCase() === 'COMPLETED') await deps.start(settings.campaign_id!);
     await db.sql(`update email_autopilot_run set added = $2, note = $3 where day = $1`, [today, out.added, out.failed ? `${out.failed} failed: ${out.errors.join('; ')}` : null]);
     return finish({ ran: true, reason: null, ...base, picked: p.rows.length, added: out.added, mix: mixOf(p.rows), sample });
   } catch (err) {
     await db.sql(`delete from email_autopilot_run where day = $1`, [today]).catch(() => {});
-    return finish({ ...empty('Adding to Smartlead failed: ' + (err as Error).message, p.target), campaign: base.campaign });
+    return finish({ ...empty('Adding leads failed: ' + (err as Error).message, p.target), campaign: base.campaign });
   }
 }
 

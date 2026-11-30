@@ -332,7 +332,7 @@ body.focus .toast{bottom:calc(86px + var(--bot))}
 <div class="sec">
 <div class="sec-h"><h2>Last 14 days</h2></div>
 <div class="panel"><div class="chart" id="chart"></div><div class="axis" id="axis"></div><div class="cap" id="chartCap"></div></div>
-<p class="hint">Bars are emails sent, green dots are days with replies. Tap a day for its numbers. From the Smartlead webhook.</p>
+<p class="hint">Bars are emails sent, green dots are days with replies. Tap a day for its numbers. From the hub's own sends and the mail in our mailboxes.</p>
 </div>
 
 <div class="sec">
@@ -360,7 +360,7 @@ body.focus .toast{bottom:calc(86px + var(--bot))}
 
 <details class="more" id="unsubCard"><summary><span class="grow">Unsubscribed and bounced</span><span class="aside" id="unsubCount"></span></summary><div class="in">
 <div class="list" id="unsubRows"><div class="empty">Loading…</div></div><p class="hint">These addresses are never emailed again.</p></div></details>
-<details class="more"><summary><span class="grow">Setup checks</span><span class="aside" id="checkSum"></span></summary><div class="in"><div id="checks"></div><h3>Sending mailboxes</h3><div class="list" id="mailboxes"></div></div></details>
+<details class="more"><summary><span class="grow">Setup checks</span><span class="aside" id="checkSum"></span></summary><div class="in"><div id="checks"></div><h3>Sending mailboxes</h3><div class="btns" style="align-items:center;flex-wrap:nowrap;margin-bottom:8px"><label class="hint" for="perBox" style="margin:0;flex:1">Emails per mailbox per day (follow-ups count)</label><input id="perBox" type="number" min="1" max="500" inputmode="numeric" style="width:84px"><button id="perBoxSave">Save</button></div><div class="list" id="mailboxes"></div></div></details>
 </section>
 
 <section id="v-inbox" hidden>
@@ -439,7 +439,7 @@ body.focus .toast{bottom:calc(86px + var(--bot))}
 <h3>Emails</h3>
 <div id="tplSteps"></div><button id="tplAddStep" class="sm block">Add a follow-up</button>
 <h3>Insert a field</h3><div id="tplFields" class="fields"></div>
-<p class="hint">Tap inside a subject or body, then a field. Lead fields are filled for each lead by Smartlead. Sender fields come from Sender on the Templates tab.</p>
+<p class="hint">Tap inside a subject or body, then a field. Lead fields are filled for each lead when the email goes out. Sender fields come from Sender on the Templates tab.</p>
 <div id="tplProblems" style="margin-top:14px"></div><div id="tplPreview"></div>
 <button id="tplDelete" class="danger block" style="margin-top:20px;background:none">Delete template</button>
 <div class="actbar"><button class="primary" id="tplSave">Save template</button><button id="tplCheck">Check</button></div>
@@ -705,7 +705,7 @@ body.focus .toast{bottom:calc(86px + var(--bot))}
   function mixText(mix){return Object.keys(mix||{}).map(function(k){return esc(k)+' '+mix[k]}).join(', ')}
   function apResult(r){
     if(r.reason)return '<p class="hint">'+esc(r.reason)+'</p>';
-    return '<p class="hint"><b>'+num(r.picked)+' leads</b> for "'+esc(r.campaign||'')+'": '+mixText(r.mix)+(r.ran?'. Added '+num(r.added)+' to Smartlead.':'. Nothing added yet.')+'</p>'+
+    return '<p class="hint"><b>'+num(r.picked)+' leads</b> for "'+esc(r.campaign||'')+'": '+mixText(r.mix)+(r.ran?'. Added '+num(r.added)+' to the campaign.':'. Nothing added yet.')+'</p>'+
       '<div class="list" style="margin-top:8px">'+(r.sample||[]).slice(0,10).map(function(x){return '<div class="rowl" style="min-height:0;padding:9px 12px"><span class="grow rt" style="font-weight:500">'+esc(x.company_name||x.email)+'</span><span class="rr">'+esc(x.mail_host||'')+'</span></div>'}).join('')+((r.sample||[]).length>10?'<div class="rowl" style="min-height:0;padding:9px 12px"><span class="rs">and '+((r.sample||[]).length-10)+' more</span></div>':'')+'</div>';
   }
   function applyAutopilot(r){
@@ -725,7 +725,7 @@ body.focus .toast{bottom:calc(86px + var(--bot))}
   function apSave(){
     var b=apSettings();
     if(b.enabled&&!b.campaign_id){$('apOn').checked=false;$('apCard').querySelector('details').open=true;return show('error','Choose the campaign to feed first.')}
-    if(b.enabled&&!confirm('Switch autopilot on? From the next weekday check it adds leads to "'+$('apCamp').selectedOptions[0].textContent+'" and Smartlead sends them.')){$('apOn').checked=false;return}
+    if(b.enabled&&!confirm('Switch autopilot on? From the next weekday check it adds leads to "'+$('apCamp').selectedOptions[0].textContent+'" and the hub sends them from the mailboxes.')){$('apOn').checked=false;return}
     api('/api/email-marketing/autopilot',{method:'POST',body:b}).then(function(){show('info',b.enabled?'Autopilot is on.':'Autopilot saved. It is off.');return loadAutopilot()}).catch(function(e){fail(e);loadAutopilot()});
   }
   $('apSave').onclick=apSave;
@@ -888,14 +888,19 @@ body.focus .toast{bottom:calc(86px + var(--bot))}
     var st=S.status||{},boxes=st.mailboxes||[],w=st.webhook,bad=0;
     var check=function(ok,t,d){if(!ok)bad++;return '<div class="check"><b class="'+(ok?'ok':'bad')+'">'+(ok?'✓':'✕')+'</b><div>'+t+(d?'<div class="aside">'+d+'</div>':'')+'</div></div>'};
     var active=S.campaigns.filter(function(c){return c.status==='ACTIVE'}).length;
-    $('checks').innerHTML=check(st.configured,'Smartlead connected')+
-      check(boxes.length>0,plural(boxes.length,'sending mailbox','sending mailboxes'),boxes.length?'':'Connect one in Smartlead, Email Accounts.')+
+    var snd=st.sender||{};
+    $('checks').innerHTML=check(st.configured,'Mailbox logins saved',st.configured?'':'Save the mailbox logins on /workers.')+
+      check(boxes.length>0,plural(boxes.length,'sending mailbox','sending mailboxes'),boxes.length?'':'Save their logins on /workers.')+
       check(S.campaigns.length>0,plural(S.campaigns.length,'campaign'))+
       check(active>0,num(active)+' sending',active?'':'Open a campaign and press Start.')+
-      (w?check(w.ready&&!(w.errors||[]).length,'Webhook on '+num(w.with_webhook)+' of '+num(w.campaigns)+' campaigns',(w.errors||[]).length?esc(w.errors.join('; ')):(w.last_event_at?'Last event '+when(w.last_event_at):'No event yet.')):'');
+      check(!snd.last_error,'Sender checks every 2 minutes',snd.last_error?esc(snd.last_error):(snd.last_tick?'Last check '+when(snd.last_tick)+', '+num(snd.last_sent||0)+' sent then':'Not checked yet since the last restart.'));
+    if(snd.settings&&document.activeElement!==$('perBox'))$('perBox').value=snd.settings.per_mailbox_per_day;
     $('checkSum').innerHTML=bad?'<span class="bad">'+plural(bad,'problem')+'</span>':'<span class="ok">All good</span>';
-    $('mailboxes').innerHTML=boxes.length?boxes.map(function(m){var broken=m.smtp_ok===false||m.imap_ok===false;return '<div class="rowl"><div class="grow"><div class="rt">'+esc(m.email)+'</div><div class="rs">'+esc([m.name,m.type].filter(Boolean).join(', '))+'</div><div class="rs">'+esc(m.sent_today)+' of '+esc(m.daily_limit)+' sent today</div></div><span class="chip '+(broken?'bad':'ok')+'">'+(broken?'failing':'ok')+'</span></div>'}).join(''):'<div class="empty">No mailbox yet.</div>';
+    $('mailboxes').innerHTML=boxes.length?boxes.map(function(m){var broken=m.smtp_ok===false||m.imap_ok===false;return '<div class="rowl"><div class="grow"><div class="rt">'+esc(m.email)+'</div><div class="rs">'+esc([m.name,m.type].filter(Boolean).join(', '))+'</div><div class="rs">'+esc(m.sent_today)+' of '+esc(m.daily_limit)+' sent today</div>'+(m.smtp_error?'<div class="rs bad" style="white-space:normal">'+esc(m.smtp_error)+'</div>':'')+'</div><span class="chip '+(broken?'bad':'ok')+'">'+(broken?'failing':'ok')+'</span></div>'}).join(''):'<div class="empty">No mailbox yet.</div>';
   }
+
+  $('perBoxSave').onclick=function(){var n=Math.round(Number($('perBox').value));if(!(n>=1&&n<=500)){show('error','Enter 1 to 500.');return}
+    api('/api/email-marketing/sender',{method:'POST',body:{per_mailbox_per_day:n}}).then(function(r){show('info','Each mailbox sends up to '+r.settings.per_mailbox_per_day+' a day.');refresh()}).catch(fail)};
 
   // ---- inbox ----
   function loadConvos(){
@@ -1094,7 +1099,7 @@ body.focus .toast{bottom:calc(86px + var(--bot))}
   $('steps').onclick=function(e){if(e.target.classList.contains('rm')){var st=readSteps();st.splice(Number(e.target.closest('.step').dataset.i),1);renderSteps(st)}};
   $('addStep').onclick=function(){var st=readSteps();st.push({subject:'',body:'',delay_days:3});renderSteps(st)};
   function renderDays(days){$('days').innerHTML=DAYS.map(function(d,i){return '<label><input type="checkbox" value="'+i+'"'+(days.indexOf(i)>=0?' checked':'')+'><span>'+d+'</span></label>'}).join('')}
-  function renderBoxes(chosen){var boxes=(S.status&&S.status.mailboxes)||[];$('campBoxes').innerHTML=boxes.length?boxes.map(function(m){return '<label><input type="checkbox" value="'+m.id+'"'+(chosen.indexOf(m.id)>=0?' checked':'')+'><span>'+esc(m.email)+'</span></label>'}).join(''):'<div class="empty warn">No mailbox connected in Smartlead yet.</div>'}
+  function renderBoxes(chosen){var boxes=(S.status&&S.status.mailboxes)||[];$('campBoxes').innerHTML=boxes.length?boxes.map(function(m){return '<label><input type="checkbox" value="'+m.id+'"'+(chosen.indexOf(m.id)>=0?' checked':'')+'><span>'+esc(m.email)+'</span></label>'}).join(''):'<div class="empty warn">No mailbox saved yet. Save the logins on /workers.</div>'}
   function editorBody(){
     return {name:$('cdName').dataset.name,steps:readSteps(),
       schedule:{timezone:$('tz').value.trim(),days:Array.prototype.map.call(document.querySelectorAll('#days input:checked'),function(i){return Number(i.value)}),start_hour:$('startH').value,end_hour:$('endH').value,min_gap_minutes:Number($('gap').value),max_new_per_day:Number($('perDay').value)},
@@ -1142,11 +1147,11 @@ body.focus .toast{bottom:calc(86px + var(--bot))}
     if(!S.camp||!S.camp.id||!confirm(label+' "'+$('cdName').dataset.name+'"?'))return;
     api('/api/email-marketing/campaigns/'+S.camp.id+'/status',{method:'POST',body:{status:st}}).then(function(){show('info','Campaign '+done+'.');return loadStatus().then(function(){return openCampaign(S.camp.id)})}).catch(fail);
   }
-  $('cdStart').onclick=function(){setStatus('START',this.textContent,'started: Smartlead sends inside the schedule')};
+  $('cdStart').onclick=function(){setStatus('START',this.textContent,'started: the hub sends inside the schedule')};
   $('cdPause').onclick=function(){setStatus('PAUSED','Pause','paused')};
   $('cdStop').onclick=function(){setStatus('STOPPED','Stop','stopped')};
   $('cdDelete').onclick=function(){
-    if(!S.camp||!S.camp.id||!confirm('Delete "'+$('cdName').dataset.name+'" in Smartlead? Its leads and stats there go with it.'))return;
+    if(!S.camp||!S.camp.id||!confirm('Delete "'+$('cdName').dataset.name+'"? Its leads and stats go with it.'))return;
     api('/api/email-marketing/campaigns/'+S.camp.id,{method:'DELETE'}).then(function(){show('info','Campaign deleted.');S.camp=null;location.hash='#campaigns'}).catch(fail);
   };
   $('sendTest').onclick=function(){
@@ -1216,7 +1221,7 @@ body.focus .toast{bottom:calc(86px + var(--bot))}
     var id=$('pushCampaign').value;if(!id)return;
     var name=$('pushCampaign').selectedOptions[0].textContent;
     if(!confirm('Add '+label+' to "'+name+'"?'))return;
-    closeSheet();show('error');show('info','Adding '+label+' to Smartlead…');$('pushAll').disabled=$('pushSelected').disabled=true;
+    closeSheet();show('error');show('info','Adding '+label+' to the campaign…');$('pushAll').disabled=$('pushSelected').disabled=true;
     api('/api/email-marketing/campaigns/'+id+'/leads',{method:'POST',body:body}).then(function(r){
       S.picked={};
       show('info','Sent '+num(r.sent)+' to "'+name+'": '+num(r.added)+' added, '+num(r.duplicates)+' already there, '+num(r.in_other_campaign)+' in another campaign, '+num(r.invalid)+' invalid, '+num(r.blocked)+' blocked.'+(r.do_not_email?' '+num(r.do_not_email)+' left out: bounced or unsubscribed before.':'')+(r.failed?'\n'+num(r.failed)+' failed: '+r.errors.join('; '):''));
