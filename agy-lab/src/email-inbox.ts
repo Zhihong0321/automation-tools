@@ -1,22 +1,18 @@
-// Leads who write to us directly. Smartlead tracks only replies in its own threads, so
-// a lead who starts a new email to the sending mailbox, a colleague who answers from
-// another address, or a mail to any other mailbox saved on /workers never reached
-// /email-marketing. Every two minutes each saved mailbox's INBOX is read over IMAP
-// (core mailbox, nothing marked read); a mail whose sender is a lead, or shares a
-// lead's company domain, or writes from the website domain of a company we sent a
-// contact form to (form-autopilot.ts), is kept in email_marketing_inbox. Mail from
-// anyone else is not kept. A contact-form answer has no campaign; our form message
-// is kept beside it as the first message of that thread.
+// Every lead's mail, read straight from our own mailboxes (the Zapmail Google Workspace
+// boxes saved on /workers). Smartlead is no longer used: nothing here asks it anything.
+// Every two minutes each saved mailbox's INBOX is read over IMAP (core mailbox, nothing
+// marked read); a mail whose sender is a lead, or shares a lead's company domain, or
+// writes from the website domain of a company we sent a contact form to
+// (form-autopilot.ts), is kept in email_marketing_inbox. Mail from anyone else is not
+// kept. A contact-form answer has no campaign; our form message is kept beside it as
+// the first message of that thread.
 //
-// A kept mail is the same reply Smartlead reported when an EMAIL_REPLY webhook for that
-// sender landed around it, or Smartlead's thread holds it: then it is left to the
-// Smartlead side. The rest is direct: after a quarter hour (Smartlead's reply check
-// can trail the mail) it joins the sender's conversation, the lead is paused in its
-// campaign so no follow-up goes out on top, the telemarketer's log notes it, and a
-// draft is written like for any reply. Approve & send answers it from the mailbox it
-// came to, over SMTP, in its own thread (email-replies.ts send()).
+// A kept mail joins the sender's conversation at once, the telemarketer's log notes it,
+// and a draft is written. Approve & send answers it from the mailbox it came to, over
+// SMTP, in its own thread (email-replies.ts send()).
 import * as db from './reportdb.ts';
-import { mailbox, secrets, smartlead as sl } from './core/index.ts';
+import { mailbox, secrets } from './core/index.ts';
+import * as templates from './email-templates.ts';
 import { htmlToText, stripQuoted, textToHtml } from './email-marketing.ts';
 
 export interface InboxRow {
@@ -52,7 +48,9 @@ async function migrate(): Promise<void> {
       created_at    timestamptz not null default now(),
       unique (mailbox, message_id)
     );
-    comment on table email_marketing_inbox is 'email-inbox.ts: mail a lead sent our mailboxes (inbound), and our SMTP answers (outbound). email is the other side''s address; direct is false when Smartlead reported the same reply';
+    -- Smartlead is gone: mail once left to its thread is shown from the mailbox like any other.
+    update email_marketing_inbox set direct = true where direct is distinct from true and handled_at is not null;
+    comment on table email_marketing_inbox is 'email-inbox.ts: mail a lead sent our mailboxes (inbound), and our SMTP answers (outbound). email is the other side''s address';
     create index if not exists email_marketing_inbox_email_idx on email_marketing_inbox (email);
     create table if not exists email_marketing_inbox_cursor (
       mailbox      text primary key,
@@ -70,8 +68,6 @@ export const ready = () => (migrated ??= migrate().catch((err) => { migrated = n
 
 /** First read of a mailbox goes this far back. */
 const FIRST_READ_DAYS = 14;
-/** Smartlead's reply check can trail the mail by minutes; a mail is judged direct only after this. */
-const SETTLE_MS = 15 * 60_000;
 /** Only mail this fresh gets a draft and a pause; older mail found on a first read is listed, not acted on. */
 const ACT_WITHIN_MS = 3 * 24 * 3600_000;
 
@@ -110,12 +106,6 @@ export async function matchSender(email: string): Promise<Match | null> {
     `select email, campaign_id::text, campaign_name, company_id::text from email_marketing_lead where lower(email) = $1 order by pushed_at desc limit 1`, [email]);
   const row = own.rows[0];
   if (row) return { lead_email: row.email.toLowerCase(), campaign_id: Number(row.campaign_id), campaign_name: row.campaign_name, company_id: row.company_id ? Number(row.company_id) : null, matched_by: 'lead' };
-  // A lead pushed into Smartlead outside the hub is in no table of ours.
-  if (sl.configured()) {
-    const lead = await sl.call('GET', '/leads/?email=' + encodeURIComponent(email)).catch(() => null);
-    const camp = (lead?.lead_campaign_data ?? [])[0];
-    if (lead?.id && camp) return { lead_email: email, campaign_id: Number(camp.campaign_id), campaign_name: camp.campaign_name ?? null, company_id: null, matched_by: 'lead' };
-  }
   const domain = email.split('@')[1] ?? '';
   // Our own domains are no lead's company, even when a test lead uses one.
   if (!domain || FREE_MAIL.test(domain) || OWN_DOMAIN.test(domain)) return null;
@@ -195,40 +185,22 @@ export async function poll(): Promise<typeof state> {
   return state;
 }
 
-/** Times Smartlead reported a reply from this address: its webhooks' arrival and its master inbox's reply time. */
-async function smartleadReplyTimes(email: string): Promise<number[]> {
-  const out = await db.sql<{ at: string }>(
-    `select received_at as at from email_marketing_event where event_type = 'EMAIL_REPLY' and lower(email) = $1
-     union all select replied_at from email_marketing_lead where lower(email) = $1 and replied_at is not null`, [email]);
-  return out.rows.map((r) => new Date(r.at).getTime());
-}
-
-/** Smartlead saw this mail when it reported a reply from the sender from a little before it to an hour after. */
-export const coveredBy = (receivedAt: number, smartleadTimes: number[]) =>
-  smartleadTimes.some((t) => t >= receivedAt - 5 * 60_000 && t <= receivedAt + 60 * 60_000);
-
-/** Inbound mail old enough to judge: direct or Smartlead's; a fresh direct one is acted on. */
+/** New inbound mail: marked handled, and a fresh one is acted on. */
 async function settle(): Promise<void> {
-  const due = await db.sql<InboxRow>(
-    `select * from email_marketing_inbox where inbound and handled_at is null and received_at < $1::timestamptz order by received_at`, [new Date(Date.now() - SETTLE_MS).toISOString()]);
+  const due = await db.sql<InboxRow>(`select * from email_marketing_inbox where inbound and handled_at is null order by received_at`);
   for (const row of due.rows) {
-    const direct = !coveredBy(new Date(row.received_at).getTime(), await smartleadReplyTimes(row.email));
-    await db.sql(`update email_marketing_inbox set handled_at = now(), direct = $2 where id = $1`, [row.id, direct]);
-    if (!direct || Date.now() - new Date(row.received_at).getTime() > ACT_WITHIN_MS) continue;
+    await db.sql(`update email_marketing_inbox set handled_at = now(), direct = true where id = $1`, [row.id]);
+    if (Date.now() - new Date(row.received_at).getTime() > ACT_WITHIN_MS) continue;
     await act(row).catch((err: Error) => console.warn(`[email-inbox] ${row.email}: ${err.message}`));
   }
 }
 
-/** A lead wrote to us directly: stop the campaign's follow-ups, tell the telemarketer, draft the answer. */
+/** A lead wrote to us: tell the telemarketer, draft the answer. */
 async function act(row: InboxRow): Promise<void> {
   const campaignId = Number(row.campaign_id);
-  if (campaignId && row.lead_email && sl.configured()) {
-    const lead = await sl.call('GET', '/leads/?email=' + encodeURIComponent(row.lead_email)).catch(() => null);
-    if (lead?.id) await sl.pauseLead(campaignId, Number(lead.id)).catch((err: Error) => console.warn(`[email-inbox] pause ${row.lead_email}: ${err.message}`));
-  }
   if (row.company_id) {
     const who = row.matched_by === 'domain' ? `${row.email} (same company as ${row.lead_email})` : row.email;
-    const where = row.matched_by === 'form' ? 'answering our contact-form message' : 'outside the campaign thread';
+    const where = row.matched_by === 'form' ? 'answering our contact-form message' : 'about our email';
     await db.sql(
       `insert into lead_activity_log (company_id, action, previous_status, new_status, notes, is_mock, created_at)
        select c.id, 'email_event', coalesce(c.lead_status, 'unassigned'), 'email_replied', $2, false, now() from company_data c where c.id = $1`,
@@ -238,7 +210,7 @@ async function act(row: InboxRow): Promise<void> {
   replies.draftSoon(row.email, campaignId || null);
 }
 
-/** Direct mail to show: inbound judged direct, and our answers. */
+/** Every kept mail to show: theirs and our answers. */
 export async function rows(email?: string): Promise<InboxRow[]> {
   if (!db.configured()) return [];
   await ready();
@@ -247,10 +219,16 @@ export async function rows(email?: string): Promise<InboxRow[]> {
             subject, body_text, body_html, in_reply_to, refs, received_at, handled_at, direct,
             (select c.name from company_data c where c.id = i.company_id) as company
        from email_marketing_inbox i
-      where direct and ($1::text is null or email = $1)
+      where ($1::text is null or email = $1)
       order by received_at`, [email ?? null]);
   return out.rows;
 }
+
+/** The latest mail this address sent any of our mailboxes. */
+export const latestFrom = async (email: string): Promise<InboxRow | null> => {
+  await ready();
+  return (await db.sql<InboxRow>(`select * from email_marketing_inbox where inbound and lower(email) = lower($1) order by received_at desc limit 1`, [email])).rows[0] ?? null;
+};
 
 export const byMessageId = async (messageId: string): Promise<InboxRow | null> => {
   await ready();
@@ -268,44 +246,24 @@ export function asMessage(r: InboxRow) {
 }
 
 /**
- * Smartlead's thread and the direct mail in one list, oldest first. A direct inbound
- * Smartlead's thread also holds (same Message-ID, or a lead reply within ten
- * minutes of it) is shown once, as Smartlead's.
- */
-export function merge<T extends { inbound: boolean; message_id: string | null; time: string | null }>(smartlead: T[], direct: T[]): T[] {
-  const ids = new Set(smartlead.map((m) => normId(m.message_id)).filter(Boolean));
-  const replyTimes = smartlead.filter((m) => m.inbound && m.time).map((m) => new Date(m.time!).getTime());
-  const extra = direct.filter((m) => {
-    if (ids.has(normId(m.message_id))) return false;
-    if (!m.inbound || !m.time) return true;
-    const t = new Date(m.time).getTime();
-    return !replyTimes.some((r) => Math.abs(r - t) <= 10 * 60_000);
-  });
-  const at = (m: T) => (m.time ? new Date(m.time).getTime() : 0);
-  return [...smartlead, ...extra].sort((a, b) => at(a) - at(b));
-}
-
-/**
- * Answers a direct mail from the mailbox it came to, in its own thread, with the
- * sender name, signature and BCC that mailbox carries in Smartlead. The answer is kept
- * as an outbound row so the thread shows it.
+ * Answers a mail from the mailbox it came to, in its own thread, under the sender
+ * profile's name. The sign-off is already in the text (email-replies.ts). The answer is
+ * kept as an outbound row so the thread shows it.
  */
 export async function answer(to: InboxRow, text: string): Promise<string> {
   const login = mailbox.logins().find((l) => l.email === to.mailbox);
   if (!login) throw Object.assign(new Error(`no login saved for ${to.mailbox} on /workers, so the answer cannot be sent from it`), { status: 503 });
-  const box = sl.configured() ? ((await sl.listMailboxes().catch(() => [])) ?? []).find((m: any) => String(m.from_email ?? '').toLowerCase() === login.email) : null;
+  const sender = await templates.getSender().catch(() => templates.DEFAULT_SENDER);
   const subject = /^re:/i.test(to.subject ?? '') ? String(to.subject) : 'Re: ' + (to.subject || 'your email');
   const when = new Date(to.received_at).toUTCString();
   const theirs = to.body_text ?? htmlToText(to.body_html ?? '');
-  // A reply that already ends with the sender's sign-off (email-replies.ts) needs no second signature under it.
-  const signature = box?.signature && !/\n\s*(regards|best regards|warm regards),?\s*\n[\s\S]*eternalgy sdn bhd/i.test(text) ? String(box.signature) : '';
-  const html = textToHtml(text) + (signature ? '<br>' + signature : '') +
+  const html = textToHtml(text) +
     `<br><div>On ${when}, ${to.email_name ? to.email_name + ' &lt;' + to.email + '&gt;' : to.email} wrote:</div>` +
     `<blockquote style="margin:0 0 0 .8ex;border-left:1px solid #ccc;padding-left:1ex">${to.body_html || textToHtml(theirs)}</blockquote>`;
-  const plain = text + (signature ? '\n\n' + htmlToText(signature) : '') + `\n\nOn ${when}, ${to.email} wrote:\n` + theirs.split('\n').map((l) => '> ' + l).join('\n');
+  const plain = text + `\n\nOn ${when}, ${to.email} wrote:\n` + theirs.split('\n').map((l) => '> ' + l).join('\n');
   const refs = [...(to.refs ?? []), to.message_id].filter(Boolean);
   const messageId = await mailbox.send(login, {
-    to: to.email, from_name: box?.from_name ?? null, bcc: box?.bcc_email ?? null,
+    to: to.email, from_name: sender.sender_name || null, bcc: null,
     subject, text: plain, html, in_reply_to: to.message_id, references: refs,
   });
   await db.sql(
@@ -322,8 +280,8 @@ export async function status() {
   await ready();
   const cur = await db.sql<{ mailbox: string; checked_at: string | null; kept: number; error: string | null; last_uid: string }>(
     `select mailbox, checked_at, kept, error, last_uid::text from email_marketing_inbox_cursor`);
-  const counts = await db.sql<{ mailbox: string; direct: string; smartlead: string; settling: string }>(
-    `select mailbox, count(*) filter (where direct)::text as direct, count(*) filter (where direct = false)::text as smartlead,
+  const counts = await db.sql<{ mailbox: string; direct: string; settling: string }>(
+    `select mailbox, count(*)::text as direct,
             count(*) filter (where handled_at is null)::text as settling
        from email_marketing_inbox where inbound group by mailbox`);
   return {
@@ -333,7 +291,7 @@ export async function status() {
       const n = counts.rows.find((r) => r.mailbox === l.email);
       return {
         email: l.email, ok: c ? !c.error : null, error: c?.error ?? null, checked_at: c?.checked_at ?? null, last_uid: Number(c?.last_uid ?? 0),
-        kept: c?.kept ?? 0, direct: Number(n?.direct ?? 0), smartlead_replies: Number(n?.smartlead ?? 0), settling: Number(n?.settling ?? 0),
+        kept: c?.kept ?? 0, direct: Number(n?.direct ?? 0), settling: Number(n?.settling ?? 0),
       };
     }),
   };

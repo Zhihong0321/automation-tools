@@ -1,21 +1,17 @@
 // The reply side of /email-marketing: every lead reply gets a drafted answer from the
-// contact model (CONTACT_LLM_*: Vectide deepseek-v4.1-flash), the operator reads it,
-// edits it if needed, and Approve & send posts it into the same Smartlead thread.
+// contact model, the operator reads it, edits it if needed, and Approve & send answers
+// it over SMTP from the mailbox it came to, in the same thread.
 //
-// A reply is drafted as soon as its webhook lands, so it is usually ready by the time
-// the page opens; opening a reply with no draft writes one on the spot. Drafts live in
-// email_marketing_draft, one per lead message answered.
-//
-// Mail a lead sent our mailboxes outside the Smartlead thread (email-inbox.ts) joins the
-// same conversation and thread; its draft is answered over SMTP from that mailbox.
+// Smartlead is no longer used. Threads are the mail our own mailboxes (Zapmail Google
+// Workspace, saved on /workers) received and sent (email-inbox.ts). A reply known only
+// from an old Smartlead webhook still shows, from the webhook's saved text.
 import fs from 'node:fs';
 import type http from 'node:http';
 import * as db from './reportdb.ts';
-import { llm } from './core/index.ts';
-import { smartlead as sl } from './core/index.ts';
+import { llm, mailbox } from './core/index.ts';
 import * as inbox from './email-inbox.ts';
 import * as templates from './email-templates.ts';
-import { cachedCampaignRows, cachedMailboxes, campaignRow, htmlToText, leads, pick, stripQuoted, textToHtml, threads, webhookEvent } from './email-marketing.ts';
+import { campaignRow, leads, stripQuoted, textToHtml, webhookEvent } from './email-marketing.ts';
 
 type Ctx = {
   json: (res: http.ServerResponse, status: number, body: unknown) => void;
@@ -25,7 +21,7 @@ type Ctx = {
 /** How to write for Eternalgy (email-skill.md): who is writing, the company's facts, the profile PDF and the voice. */
 export const SKILL = fs.readFileSync(new URL('./email-skill.md', import.meta.url), 'utf8').trim();
 
-/** mailbox: set on mail that came to one of our mailboxes outside Smartlead's thread. */
+/** mailbox: the one of our mailboxes the mail came to. */
 export interface Message { inbound: boolean; stats_id: string | null; message_id: string | null; time: string | null; subject: string | null; body: string; body_html: string; mailbox?: string | null }
 
 export interface Draft {
@@ -72,7 +68,7 @@ export function latestInbound(messages: Message[]): Message | null {
   return null;
 }
 
-/** Messages carry no id in some Smartlead builds; the time keeps one reply apart from the next. */
+/** A message without an id is kept apart from the next by its time. */
 export const messageKey = (m: Message) => String(m.message_id || m.stats_id || m.time || 'reply');
 
 /** Every draft for one customer message, newest first: the first answer, then follow-ups keyed "<id>#1", "<id>#2". */
@@ -132,16 +128,37 @@ async function companyFor(email: string, campaignId: number): Promise<{ id: stri
   return out.rows[0] ?? { id: null, name: null, category: null };
 }
 
-/** The thread for this lead in this campaign (or its first campaign with a reply), with the mail they sent us directly. */
+/**
+ * The thread for this lead: every mail our mailboxes kept from or to them, oldest first,
+ * for this campaign when it has some. A reply known only from an old webhook shows from
+ * its saved text.
+ */
 async function loadThread(email: string, campaignId: number | null) {
-  const [t, direct] = await Promise.all([threads(email, campaignId), inbox.rows(email).catch(() => [])]);
-  const thread = t.threads.find((x) => !campaignId || x.campaign_id === campaignId) ?? t.threads.find((x) => x.messages.some((m: Message) => m.inbound)) ?? t.threads[0] ?? null;
-  if (!direct.length) return { lead: t.lead, thread };
-  const first = direct.find((r) => !campaignId || Number(r.campaign_id) === campaignId) ?? direct[0];
-  // Someone who only ever wrote to us directly (a lead's colleague) has no Smartlead thread: the mailbox's is theirs.
-  const base = thread ?? { campaign_id: Number(first.campaign_id), campaign_name: first.campaign_name, category_id: null, last_sent_at: null, last_reply_at: null, messages: [], error: null };
-  const lead = t.lead ?? { id: null, email, first_name: first.email_name, last_name: null, company_name: first.company ?? null, custom_fields: null, unsubscribed: false };
-  return { lead, thread: { ...base, messages: inbox.merge(base.messages as Message[], direct.map(inbox.asMessage)) } };
+  const [mail, known, hooks] = await Promise.all([
+    inbox.rows(email).catch(() => [] as inbox.InboxRow[]),
+    db.sql<{ campaign_id: string; campaign_name: string | null; company: string | null }>(
+      `select l.campaign_id::text, l.campaign_name, c.name as company from email_marketing_lead l left join company_data c on c.id = l.company_id
+        where lower(l.email) = $1 order by (l.campaign_id = $2) desc, l.pushed_at desc limit 1`, [email, campaignId ?? 0]).then((r) => r.rows[0] ?? null).catch(() => null),
+    db.sql<{ id: string; campaign_id: string | null; payload: unknown; received_at: string }>(
+      `select id::text, campaign_id::text, payload, received_at from email_marketing_event where event_type = 'EMAIL_REPLY' and lower(email) = $1 order by received_at`, [email])
+      .then((r) => r.rows).catch(() => []),
+  ]);
+  const mine = mail.filter((r) => !campaignId || Number(r.campaign_id) === campaignId);
+  const use = mine.length ? mine : mail;
+  const first = use[0];
+  if (!first && !known && !hooks.length) return { lead: null, thread: null };
+  const messages: Message[] = use.map(inbox.asMessage);
+  if (!messages.some((m) => m.inbound)) {
+    for (const h of hooks) {
+      const e = webhookEvent(h.payload);
+      messages.push({ inbound: true, stats_id: null, message_id: 'webhook-' + h.id, time: e.at || new Date(h.received_at).toISOString(), subject: e.subject, body: e.text, body_html: textToHtml(e.text) });
+    }
+  }
+  const cid = first ? Number(first.campaign_id) : campaignId ?? Number(known?.campaign_id ?? hooks[0]?.campaign_id ?? 0);
+  return {
+    lead: { id: null, email, first_name: first?.email_name ?? null, last_name: null, company_name: first?.company ?? known?.company ?? null, custom_fields: null, unsubscribed: false },
+    thread: { campaign_id: cid, campaign_name: first?.campaign_name ?? known?.campaign_name ?? null, category_id: null, last_sent_at: null, last_reply_at: null, messages, error: null },
+  };
 }
 
 const pending = new Map<string, Promise<Draft>>();
@@ -158,7 +175,7 @@ export function generate(email: string, campaignId: number | null, instruction: 
   const job = (async () => {
     await ready();
     const { lead, thread } = await loadThread(email, campaignId);
-    if (!lead || !thread) throw Object.assign(new Error(`${email} has no Smartlead thread`), { status: 404 });
+    if (!lead || !thread) throw Object.assign(new Error(`no mail from ${email} in any of our mailboxes`), { status: 404 });
     const messages = thread.messages as Message[];
     const target = latestInbound(messages);
     if (!target) throw Object.assign(new Error(`${email} has not replied in "${thread.campaign_name}"`), { status: 404 });
@@ -194,7 +211,7 @@ export function generate(email: string, campaignId: number | null, instruction: 
   return job;
 }
 
-/** The webhook's hook: draft in the background, never holding up Smartlead's call. */
+/** Draft in the background, never holding up the caller. */
 export function draftSoon(email: string, campaignId: number | null): void {
   if (!llm.config()) return;
   void generate(email, campaignId).catch((err: Error) => console.warn(`[email-replies] no draft for ${email}: ${err.message}`));
@@ -212,11 +229,12 @@ export async function send(draftId: number, body: string): Promise<Draft> {
   const d = out.rows[0];
   if (!d) throw Object.assign(new Error('no such draft'), { status: 404 });
   if (d.status === 'sent') throw Object.assign(new Error(`already sent ${d.sent_at}`), { status: 409 });
-  // No stats id: the lead wrote to our mailbox directly, so the answer goes out from it over SMTP.
-  // A follow-up's key is "<message id>#n"; the customer's real message id is the part before it.
+  // The answer goes out over SMTP from the mailbox their mail came to. A follow-up's key is
+  // "<message id>#n"; the customer's real message id is the part before it.
   const messageId = d.reply_message_id.replace(/#\d+$/, '');
-  const direct = d.reply_stats_id ? null : await inbox.byMessageId(messageId);
-  if (!d.reply_stats_id && !direct?.inbound) throw Object.assign(new Error('Smartlead gave this reply no stats id, so it cannot be answered in the thread'), { status: 422 });
+  const byId = await inbox.byMessageId(messageId);
+  const direct = byId?.inbound ? byId : await inbox.latestFrom(d.email);
+  if (!direct) throw Object.assign(new Error(`no mail from ${d.email} is in any of our mailboxes, so there is no thread to answer from`), { status: 422 });
   const typed = body.trim();
   if (!typed) throw Object.assign(new Error('the reply is empty'), { status: 400 });
   const text = await signed(typed);
@@ -224,15 +242,7 @@ export async function send(draftId: number, body: string): Promise<Draft> {
   const claim = await db.sql(`update email_marketing_draft set status = 'sent', sent_at = now(), sent_body = $2, updated_at = now() where id = $1 and status <> 'sent' returning id`, [draftId, text]);
   if (!claim.rowCount) throw Object.assign(new Error('already sent'), { status: 409 });
   try {
-    if (direct) await inbox.answer(direct, text);
-    else await sl.reply(Number(d.campaign_id), {
-      email_stats_id: d.reply_stats_id,
-      email_body: textToHtml(text),
-      // reply_message_id doubles as the draft's key and can be a stats id or a time; only a real Message-ID goes on.
-      reply_message_id: /[@<]/.test(messageId) ? messageId : undefined,
-      reply_email_time: d.reply_time ?? undefined,
-      reply_email_body: d.reply_html ?? undefined,
-    });
+    await inbox.answer(direct, text);
   } catch (err) {
     await db.sql(`update email_marketing_draft set status = 'ready', sent_at = null, error = $2, updated_at = now() where id = $1`, [draftId, (err as Error).message]);
     throw err;
@@ -253,9 +263,8 @@ export interface Conversation {
 }
 
 /**
- * Every thread where the lead replied: the webhook's record first, then Smartlead's
- * master inbox for anything that replied before the webhook existed, then mail they
- * sent our mailboxes directly.
+ * Every thread where the lead replied: the old webhook's record, then mail they sent our
+ * mailboxes.
  */
 export async function conversations(): Promise<Conversation[]> {
   await ready();
@@ -300,24 +309,7 @@ export async function conversations(): Promise<Conversation[]> {
       add({ email: r.email, campaign_id: Number(r.campaign_id), campaign_name: r.campaign_name, company: r.company, category: r.category,
         replied_at: new Date(r.replied_at).toISOString(), preview: previews.get(key(r.email, r.campaign_id)) ?? '' });
     }
-    if (sl.configured()) {
-      for (let offset = 0; offset < 200; offset += 20) {
-        const page = await sl.inboxReplies(offset, 20).catch(() => null);
-        const rows: any[] = Array.isArray(page?.data) ? page!.data : [];
-        for (const m of rows) {
-          const email = String(pick(m, 'lead_email', 'lead.email', 'to_email', 'email') ?? '').toLowerCase();
-          const campaign = Number(pick(m, 'email_campaign_id', 'campaign_id', 'campaign.id'));
-          if (!email || !campaign) continue;
-          const when = pick(m, 'last_reply_time', 'reply_time', 'last_message.received_at');
-          add({ email, campaign_id: campaign, campaign_name: pick(m, 'email_campaign_name', 'campaign_name', 'campaign.name'),
-            company: pick(m, 'lead_company_name', 'company_name', 'lead.company_name', 'lead.company'), category: null,
-            replied_at: when ? new Date(when).toISOString() : null,
-            preview: stripQuoted(htmlToText(pick(m, 'last_reply.email_body', 'last_message.body', 'email_body', 'reply_body') ?? '')) });
-        }
-        if (rows.length < 20) break;
-      }
-    }
-    // Mail the lead sent our mailboxes outside the Smartlead thread.
+    // Mail the lead sent our mailboxes.
     for (const r of inboxRows) {
       if (!r.inbound) continue;
       add({ email: r.email, campaign_id: Number(r.campaign_id), campaign_name: r.campaign_name, company: r.company ?? null, category: null,
@@ -336,8 +328,9 @@ export async function conversations(): Promise<Conversation[]> {
 export async function dashboard() {
   const [leadSet, campaigns, mailboxes, convos, daily] = await Promise.all([
     db.configured() ? leads({}) : Promise.resolve({ all: [], shown: [] }),
-    sl.configured() ? cachedCampaignRows() : Promise.resolve([]),
-    sl.configured() ? cachedMailboxes().catch(() => []) : Promise.resolve([]),
+    // Smartlead is no longer used: no campaign rows from it, the mailboxes are our own logins.
+    Promise.resolve([] as ReturnType<typeof campaignRow>[]),
+    Promise.resolve(mailbox.logins().map((l) => ({ email: l.email }))),
     conversations().catch(() => []),
     db.sql<{ day: string; sent: string; opened: string; replied: string; bounced: string }>(`
       with days as (
@@ -424,7 +417,7 @@ export async function handle(req: http.IncomingMessage, res: http.ServerResponse
       const campaignId = Number(url.searchParams.get('campaign_id')) || null;
       if (!email) return send_(400, { error: 'email is required' });
       const { lead, thread } = await loadThread(email, campaignId);
-      if (!lead || !thread) return send_(404, { error: `${email} has no Smartlead thread` });
+      if (!lead || !thread) return send_(404, { error: `no mail from ${email} in any of our mailboxes` });
       const target = latestInbound(thread.messages as Message[]);
       const company = await companyFor(email, thread.campaign_id);
       const draft = target ? (await draftsFor(thread.campaign_id, email, messageKey(target)))[0] ?? null : null;
@@ -453,7 +446,7 @@ export async function handle(req: http.IncomingMessage, res: http.ServerResponse
     }
     return send_(404, { error: 'not found' });
   } catch (err) {
-    const status = (err as { status?: number }).status ?? (err instanceof sl.SmartleadError ? (err.status >= 500 ? 502 : err.status) : 500);
+    const status = (err as { status?: number }).status ?? 500;
     return send_(status, { error: (err as Error).message });
   }
 }
