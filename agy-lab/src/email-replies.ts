@@ -201,7 +201,8 @@ export function generate(email: string, campaignId: number | null, instruction: 
       error = (err as Error).message;
     }
     const saved = await db.sql<Draft>(
-      `update email_marketing_draft set draft = coalesce($4, draft), status = $5, error = $6, model = coalesce($7, model), updated_at = now()
+      // "No reply needed" tapped while the model was still writing stays: the finished draft is saved, the status is not put back to ready.
+      `update email_marketing_draft set draft = coalesce($4, draft), status = case when status = 'dismissed' then 'dismissed' else $5 end, error = $6, model = coalesce($7, model), updated_at = now()
         where campaign_id = $1 and email = $2 and reply_message_id = $3 returning *`,
       [...ident, draft, draft ? 'ready' : 'failed', error, model]);
     db.invalidateSwr('emailReplies:conversations');
