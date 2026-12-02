@@ -3644,6 +3644,24 @@ export async function handleApi(req: http.IncomingMessage, res: http.ServerRespo
   }
 
   // ---- Lead distribution & telemarketer assignment -----------------------
+  // Negeri Sembilan leads with a company name and a mobile number, one SQL pass.
+  if (method === 'GET' && p === '/api/leads/export-ns-mobile') {
+    const rows = await db.negeriSembilanMobileLeads();
+    const esc = (val: unknown) => {
+      const s = String(val == null ? '' : val);
+      return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const lines = ['ID,Company Name,Mobile,Address,Category,Lead Status,Assigned To'];
+    for (const r of rows) lines.push([r.id, r.name, r.phone, r.address, r.category, r.lead_status, r.assigned_to].map(esc).join(','));
+    res.writeHead(200, {
+      'content-type': 'text/csv; charset=utf-8',
+      'content-disposition': `attachment; filename="negeri-sembilan-mobile-leads-${new Date().toISOString().slice(0, 10)}.csv"`,
+      'cache-control': 'no-store',
+    });
+    res.end('﻿' + lines.join('\r\n'));
+    return true;
+  }
+
   if (method === 'GET' && p === '/api/leads/export') {
     const search = url.searchParams.get('search');
     const status = url.searchParams.get('status');

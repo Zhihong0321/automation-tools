@@ -1372,6 +1372,30 @@ export function negeriSembilanSql(a: string): string {
 }
 
 /**
+ * Every visible, not-do-not-call lead in Negeri Sembilan that has a company name
+ * and a Malaysian mobile number (01x, written 01x or +601x) in its Maps phone
+ * field. One SQL pass over the whole table, no paging.
+ */
+export async function negeriSembilanMobileLeads(): Promise<Array<{ id: string; name: string; phone: string; address: string | null; category: string | null; lead_status: string; assigned_to: string | null }>> {
+  if (!configured()) return [];
+  await migrate();
+  const digits = "regexp_replace(coalesce(c.phone, ''), '[^0-9]', '', 'g')";
+  const res = await sql<{ id: string; name: string; phone: string; address: string | null; category: string | null; lead_status: string; assigned_to: string | null }>(
+    `select c.id::text, c.name, c.phone, c.address, c.category,
+            coalesce(c.lead_status, 'unassigned') as lead_status, c.assigned_to
+       from company_data c
+      where c.merged_into is null
+        and coalesce(c.is_hidden, false) = false
+        and coalesce(c.lead_status, 'unassigned') <> 'do_not_call'
+        and trim(coalesce(c.name, '')) <> ''
+        and ${digits} ~ '^(0|60)1[0-9]{8,9}$'
+        and ${negeriSembilanSql("coalesce(c.address, '')")}
+      order by lower(c.name), c.id`,
+  );
+  return res.rows;
+}
+
+/**
  * Active, visible, non-DNC, non-blacklisted companies the auto-queue may research,
  * Negeri Sembilan first.
  * A lead qualifies when it has never had a legacy contact report, or when its
